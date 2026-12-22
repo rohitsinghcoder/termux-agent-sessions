@@ -1,0 +1,10 @@
+/run/
+/build.*/
+/*.apk
+*.idsig
+__pycache__/
+*.pyc
+*.keystore
+*.jks
+.env*
+*.log
