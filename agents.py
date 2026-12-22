@@ -1,5 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/python
 """Local launcher for three independent Termux sessions."""
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -11,14 +12,17 @@ import subprocess as sp
 import sys
 import time
 
+import host
+
 os.umask(0o077)
 home = Path.home()
 base = Path(__file__).resolve().parent
 private = base / 'run'
 private.mkdir(exist_ok=True, mode=0o700)
 prefix = '/data/data/com.termux/files/usr'
-os.environ['PATH'] = f'{home}/.local/bin:{prefix}/bin:{home}/bin:' + os.environ['PATH']
-os.environ['TMUX_TMPDIR'] = prefix + '/var/run'
+bins = [f'{home}/.local/bin', f'{prefix}/bin', f'{home}/bin', *os.get_exec_path()]
+os.environ['PATH'] = os.pathsep.join(dict.fromkeys(path for path in bins if path))
+os.environ.setdefault('TMUX_TMPDIR', prefix + '/var/run')
 agents = ('agy', 'codex', 'claude')
 tm = ['tmux', '-L', 'termux-agent-sessions']
 
@@ -60,20 +64,54 @@ def wake(active):
             (private / 'awake').unlink(missing_ok=True)
 
 
+@contextmanager
+def locked():
+    with (private / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def claude_auth():
+    try:
+        auth = run('claude', 'auth', 'status', timeout=4)
+        data = json.loads(auth.stdout)
+        if isinstance(data, dict) and isinstance(data.get('loggedIn'), bool):
+            return 'off' if data['loggedIn'] else 'login'
+    except FileNotFoundError:
+        return 'missing'
+    except (OSError, sp.TimeoutExpired, ValueError):
+        pass
+    return 'auth-unavailable'
+
+
+def update_worker(name, state, final=False):
+    with locked():
+        if load(name + '.pid') != str(os.getpid()):
+            return
+        save(name, state)
+        if final:
+            (private / (name + '.pid')).unlink(missing_ok=True)
+            if name == 'codex':
+                (private / 'pair.sock').unlink(missing_ok=True)
+            wake(any(load(a + '.pid') for a in sessions() - {name}))
+
+
 def worker(name):
     def finish(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGHUP, finish)
     signal.signal(signal.SIGTERM, finish)
+    outcome = 'exited'
     try:
         if name == 'codex':
-            import host
-            host.serve(private, lambda state: save(name, state))
+            host.serve(private, lambda state: update_worker(name, state))
         else:
             args = ['agy', '--remote-control'] if name == 'agy' else ['claude', 'remote-control']
             with sp.Popen(args) as proc:
                 try:
-                    proc.wait()
+                    update_worker(name, 'running')
+                    if proc.wait():
+                        outcome = 'failed'
                 finally:
                     if proc.poll() is None:
                         proc.terminate()
@@ -81,30 +119,26 @@ def worker(name):
                             proc.wait(3)
                         except sp.TimeoutExpired:
                             proc.kill()
-        save(name, 'exited')
     except KeyboardInterrupt:
-        pass
+        outcome = 'off'
     except Exception as err:
         print(str(err), file=sys.stderr)
-        save(name, 'failed')
+        outcome = 'failed'
     finally:
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        # Avoid releasing another agent's lock on simultaneous exits.
-        with (private / 'lock').open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if load(name + '.pid') == str(os.getpid()):
-                (private / (name + '.pid')).unlink(missing_ok=True)
-                wake(any(load(a + '.pid') for a in sessions() - {name}))
+        update_worker(name, outcome, final=True)
 
 
 def start(name):
     if name in sessions():
-        return
+        return False
     if name == 'claude':
-        auth = run('claude', 'auth', 'status', timeout=10)
-        if not json.loads(auth.stdout or '{}').get('loggedIn'):
-            save(name, 'login')
-            return
+        state = claude_auth()
+        if state != 'off':
+            save(name, state)
+            return False
+    if name == 'codex':
+        (private / 'pair.sock').unlink(missing_ok=True)
     save(name, 'connecting')
     launch = run(*tm, 'new-session', '-d', '-x', '118', '-y', '38', '-s', name,
                  '-c', str(home), '-P', '-F', '#{pane_pid}', sys.executable,
@@ -113,7 +147,13 @@ def start(name):
         save(name, 'failed')
         raise RuntimeError('Could not create a Termux session')
     save(name + '.pid', launch.stdout.strip())
+    if name == 'agy':
+        run(*tm, 'set-option', '-t', name, 'status', 'off')
+    else:
+        run(*tm, 'set-option', '-t', name, 'mouse', 'off')
+        run(*tm, 'rename-window', '-t', name, name.title() + ' host')
     wake(True)
+    return True
 
 
 def stop(name):
@@ -123,6 +163,8 @@ def stop(name):
         if name in sessions():
             run(*tm, 'kill-session', '-t', name)
     (private / (name + '.pid')).unlink(missing_ok=True)
+    if name == 'codex':
+        (private / 'pair.sock').unlink(missing_ok=True)
     save(name, 'off')
 
 
@@ -132,7 +174,7 @@ def inspect():
     for name in agents:
         state = load(name)
         if name not in active:
-            states[name] = state if state in ('failed', 'login', 'exited') else 'off'
+            states[name] = state if state in ('failed', 'login', 'exited', 'missing', 'auth-unavailable') else 'off'
         elif name == 'codex':
             states[name] = state or 'connecting'
         else:
@@ -147,6 +189,74 @@ def inspect():
     return dict(agents=states, wake=bool(load('awake')))
 
 
+def query_codex(cmd):
+    timeout = host.CHECK_TIMEOUT if cmd == 'check' else host.PAIR_TIMEOUT
+    try:
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(timeout)
+            conn.connect(str(private / 'pair.sock'))
+            conn.sendall(cmd.encode())
+            response = conn.makefile('rb')
+            with response:
+                payload = response.read(8192)
+    except socket.timeout:
+        raise RuntimeError('Codex did not reply in time. Try again.') from None
+    except OSError:
+        raise RuntimeError('Codex host unavailable. Restart Codex and try again.') from None
+    if cmd == 'check' and payload == b'ok':
+        return
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        raise RuntimeError('Invalid response from the Codex host. Restart Codex.') from None
+    if not isinstance(data, dict):
+        raise RuntimeError('Invalid response from the Codex host.')
+    if data.get('error'):
+        raise RuntimeError(str(data['error']))
+    if not data.get('code') or cmd == 'check':
+        raise RuntimeError('Codex did not return a pairing code.')
+    return data['code']
+
+
+def status():
+    with locked():
+        active = sessions()
+        if not active:
+            (private / 'awake').unlink(missing_ok=True)
+        for name in active - {'codex'}:
+            # Repair the marker left by older, still-running launchers.
+            if load(name) == 'connecting':
+                save(name, 'running')
+        owner = load('codex.pid')
+        auth_state = load('claude')
+    if 'codex' in active and (load('codex') == 'connected' or (private / 'pair.sock').exists()):
+        try:
+            query_codex('check')
+        except RuntimeError:
+            with locked():
+                if owner and owner == load('codex.pid') and load('codex') == 'connected':
+                    save('codex', 'unverified')
+    if 'claude' not in active and auth_state in ('login', 'missing', 'auth-unavailable'):
+        state = claude_auth()
+        with locked():
+            if load('claude') == auth_state:
+                save('claude', state)
+    return inspect()
+
+
+def pairing(cmd, owner):
+    deadline = time.monotonic() + host.STARTUP_SECONDS + 2
+    while True:
+        state = load('codex')
+        if not owner or load('codex.pid') != owner or state in ('failed', 'off', 'exited', 'disabled', 'errored'):
+            raise RuntimeError('Codex stopped or failed to connect. Check login and restart Codex.')
+        if state in ('connected', 'pair', 'unverified'):
+            return query_codex(cmd)
+        if time.monotonic() >= deadline:
+            raise RuntimeError('Codex is still connecting. Refresh before pairing.')
+        time.sleep(.2)
+
+
 def action(cmd, name):
     if cmd == 'attach' and name in agents:
         os.execvp('tmux', tm + ['attach-session', '-t', name])
@@ -154,30 +264,15 @@ def action(cmd, name):
         os.chdir(home)
         os.execlp('claude', 'claude', 'auth', 'login')
     if cmd == 'status':
-        if 'codex' in sessions() and load('codex') in ('pair','errored','disabled','unverified','connected'):
-            with socket.socket(socket.AF_UNIX) as conn:
-                try:
-                    conn.settimeout(4)
-                    conn.connect(str(private / 'pair.sock'))
-                    conn.sendall(b'check')
-                    verified = conn.recv(8) == b'ok'
-                except OSError:
-                    verified = False
-                if not verified and load('codex') == 'connected':
-                    save('codex', 'unverified')
-        if load('claude') == 'login':
-            auth = run('claude','auth','status', timeout=7)
-            if json.loads(auth.stdout or '{}').get('loggedIn'):
-                save('claude','off')
-        return inspect()
+        return status()
     if name not in agents and (cmd, name) != ('stop', 'all'):
         raise ValueError('Unknown agent')
-    with (private / 'lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with locked():
         if cmd == 'start' or (cmd in ('pair', 'link') and name == 'codex'):
             if not sessions() and load('awake'):
                 (private / 'awake').unlink(missing_ok=True)
-            start(name)
+            started = start(name)
+            owner = load(name + '.pid')
         elif cmd == 'stop':
             for a in (agents if name == 'all' else (name,)):
                 stop(a)
@@ -185,25 +280,23 @@ def action(cmd, name):
         else:
             raise ValueError('Unknown action')
     if cmd in ('pair', 'link'):
-        for _ in range(45):
-            if load('codex') in ('connected', 'pair', 'failed', 'errored'):
-                break
-            time.sleep(.25)
-        with socket.socket(socket.AF_UNIX) as conn:
-            conn.settimeout(14)
-            conn.connect(str(private / 'pair.sock'))
-            conn.sendall(cmd.encode())
-            data = json.loads(conn.recv(8192) or b'{}')
-            if not data.get('code'):
-                raise RuntimeError('No pairing code returned')
-            return dict(inspect(), **{cmd:data['code']})
+        code = pairing(cmd, owner)
+        return dict(inspect(), **{cmd: code})
     if cmd == 'start':
-        if name == 'codex' and load('codex') == 'pair':
-            return action('status', 'all')
-        for _ in range(48 if name == 'codex' else 9):
-            if load(name) != 'connecting' or (name == 'agy' and inspect()['agents']['agy'].startswith('host ')):
+        if not started:
+            if name == 'codex' and load(name) == 'pair':
+                return status()
+            return inspect()
+        deadline = time.monotonic() + (host.STARTUP_SECONDS + 2 if name == 'codex' else 2.25)
+        while time.monotonic() < deadline:
+            if load(name + '.pid') != owner:
                 break
-            time.sleep(.25)
+            if name == 'agy':
+                if inspect()['agents']['agy'].startswith('host '):
+                    break
+            elif load(name) != 'connecting':
+                break
+            time.sleep(.15)
     return inspect()
 
 

@@ -57,6 +57,8 @@ for line in sys.stdin:
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(lambda k:self.call('start',k),['codex','agy','claude','agy']))
         status=self.call('status')
+        for name in ['agy', 'claude']:
+            self.assertEqual((self.root/'run'/name).read_text(),'running')
         self.assertEqual(status['agents'],dict(agy='host test-host',codex='pair',claude='running'))
         self.assertEqual(self.call('link','codex')['link'],'test-link')
         self.assertEqual(self.call('pair','codex')['pair'],'test-code')
@@ -73,6 +75,47 @@ for line in sys.stdin:
         result=self.call('start','claude')
         self.assertEqual(result['agents']['claude'],'login')
         self.assertFalse(result['wake'])
+
+
+    def test_noise_and_pair_errors(self):
+        exe = self.root / '.local/bin/codex'
+        script = exe.read_text().replace('    m=json.loads(line)', '''    print("diagnostic", flush=True)
+    print("", flush=True)
+    m=json.loads(line)
+    if m.get("method") == "remoteControl/pairing/status":
+        open("status-called","w").close()
+    if m.get("method") == "remoteControl/pairing/start":
+        if m["params"]["manualCode"]:
+            print(json.dumps({"id":m["id"],"result":{}}),flush=True)
+        else:
+            print(json.dumps({"id":m["id"],"error":{"message":"Pairing denied"}}),flush=True)
+        continue''')
+        exe.write_text(script)
+        self.assertEqual(self.call('start','codex')['agents']['codex'],'pair')
+        for cmd,expected in [('pair','no pairing code'),('link','Pairing denied')]:
+            res=subprocess.run([sys.executable,'agents.py',cmd,'codex'],cwd=self.root,
+                               env=self.env,capture_output=True,text=True,timeout=10)
+            self.assertIn(expected,json.loads(res.stdout)['error'])
+        self.assertFalse((self.root/'status-called').exists())
+        self.call('stop','all')
+
+    def test_dead_stdout_stops_host(self):
+        exe = self.root / '.local/bin/codex'
+        exe.write_text(exe.read_text()+'''
+    if m.get('method')=='remoteControl/client/list':
+        import time
+        time.sleep(.25)
+        os.close(1)
+        time.sleep(60)
+''')
+        self.call('start','codex')
+        import time
+        for _ in range(30):
+            if (self.root/'run/codex').read_text()=='failed':
+                break
+            time.sleep(.1)
+        self.assertEqual((self.root/'run/codex').read_text(),'failed')
+        self.assertFalse((self.root/'run/pair.sock').exists())
 
 
 if __name__=='__main__':

@@ -27,6 +27,8 @@ Run this from the repo folder. It sends the pairing link directly to the ChatGPT
 python pair_chatgpt.py
 ```
 
+To add or re-pair a device when a client is already paired, run `python pair_chatgpt.py --force`. This requests a fresh link and leaves existing clients registered.
+
 ### Session controls
 
 | Command | Effect |
@@ -35,7 +37,7 @@ python pair_chatgpt.py
 | `./agents.py attach agy` | View the terminal. Detach with Ctrl+B then D |
 | `./agents.py stop claude` | End one managed session |
 | `./agents.py stop all` | End all managed sessions, interrupting active work |
-| `python test_agents.py -v` | Run isolated tests with fake provider CLIs |
+| `python -m unittest -v` | Run isolated tests with fake provider CLIs |
 
 ## Boundaries
 
