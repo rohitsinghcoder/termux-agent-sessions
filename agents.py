@@ -1,6 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/python
 """Local launcher for three independent Termux sessions."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from datetime import datetime
 import fcntl
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import re
 import signal
 import socket
+import sqlite3
 import subprocess as sp
 import sys
 import time
@@ -23,8 +25,28 @@ prefix = '/data/data/com.termux/files/usr'
 bins = [f'{home}/.local/bin', f'{prefix}/bin', f'{home}/bin', *os.get_exec_path()]
 os.environ['PATH'] = os.pathsep.join(dict.fromkeys(path for path in bins if path))
 os.environ.setdefault('TMUX_TMPDIR', prefix + '/var/run')
+DROP_ENV = (
+    'NO_COLOR', 'CODEX_CI', 'CODEX_SANDBOX_NETWORK_DISABLED',
+    'CODEX_TOOL_CALL_ID', 'CODEX_SESSION_ID', 'CODEX_THREAD_ID',
+    'CODEX_PERMISSION_PROFILE', 'CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS',
+)
+AGY_DATA = home / '.gemini' / 'antigravity-cli'
+UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.I)
+HOST_RE = re.compile(r'(?i)hostname\s*[:·]\s*([a-z0-9-]{3,70})')
+PROMPT_RE = re.compile(r'(?i)(trust (this|the) (folder|directory)|sign in with google)')
 agents = ('agy', 'codex', 'claude')
 tm = ['tmux', '-L', 'termux-agent-sessions']
+
+
+def clean_env(env=None):
+    target = os.environ if env is None else env
+    for key in DROP_ENV:
+        target.pop(key, None)
+    target.setdefault('COLORTERM', 'truecolor')
+    return target
+
+
+clean_env()
 
 
 def run(*args, timeout=6):
@@ -93,12 +115,15 @@ def update_worker(name, state, final=False):
             (private / (name + '.pid')).unlink(missing_ok=True)
             if name == 'codex':
                 (private / 'pair.sock').unlink(missing_ok=True)
+            if name == 'agy':
+                (private / 'agy.host').unlink(missing_ok=True)
             wake(any(load(a + '.pid') for a in sessions() - {name}))
 
 
 def worker(name):
     def finish(*_):
         raise KeyboardInterrupt
+    clean_env()
     signal.signal(signal.SIGHUP, finish)
     signal.signal(signal.SIGTERM, finish)
     outcome = 'exited'
@@ -139,14 +164,19 @@ def start(name):
             return False
     if name == 'codex':
         (private / 'pair.sock').unlink(missing_ok=True)
+    if name == 'agy':
+        (private / 'agy.host').unlink(missing_ok=True)
     save(name, 'connecting')
     launch = run(*tm, 'new-session', '-d', '-x', '118', '-y', '38', '-s', name,
-                 '-c', str(home), '-P', '-F', '#{pane_pid}', sys.executable,
-                 str(base / 'agents.py'), 'worker', name)
+                 '-e', 'COLORTERM=truecolor', '-c', str(home), '-P', '-F', '#{pane_pid}',
+                 sys.executable, str(base / 'agents.py'), 'worker', name)
     if launch.returncode:
         save(name, 'failed')
         raise RuntimeError('Could not create a Termux session')
     save(name + '.pid', launch.stdout.strip())
+    for key in DROP_ENV:
+        run(*tm, 'set-environment', '-gu', key)
+    run(*tm, 'set-environment', '-g', 'COLORTERM', 'truecolor')
     if name == 'agy':
         run(*tm, 'set-option', '-t', name, 'status', 'off')
     else:
@@ -165,7 +195,148 @@ def stop(name):
     (private / (name + '.pid')).unlink(missing_ok=True)
     if name == 'codex':
         (private / 'pair.sock').unlink(missing_ok=True)
+    if name == 'agy':
+        (private / 'agy.host').unlink(missing_ok=True)
     save(name, 'off')
+
+
+def cached_agy_host():
+    pid = load('agy.pid').strip()
+    owner, sep, hostname = load('agy.host').strip().partition(':')
+    return hostname if sep and pid and owner == pid and hostname else ''
+
+
+def capture_agy_host(pane):
+    match = HOST_RE.search(pane)
+    if match:
+        pid = load('agy.pid').strip()
+        if pid:
+            save('agy.host', f'{pid}:{match[1]}')
+        return match[1]
+    return cached_agy_host()
+
+
+def parse_iso_ts(raw):
+    if not raw or not isinstance(raw, str):
+        return 0.0
+    text = re.sub(r'(\.\d{6})\d+', r'\1', raw.strip()).replace('Z', '+00:00')
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def latest_agy_conversation():
+    db = AGY_DATA / 'conversation_summaries.db'
+    if not db.exists():
+        return None
+    try:
+        with closing(sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=1)) as con:
+            row = con.execute(
+                "SELECT conversation_id, last_modified_time, status "
+                "FROM conversation_summaries "
+                "WHERE parent_conversation_id = '' AND step_count > 0 "
+                "ORDER BY (status = 'CASCADE_RUN_STATUS_RUNNING') DESC, "
+                "last_modified_time DESC LIMIT 1"
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    if not row or not UUID_RE.fullmatch(row[0] or ''):
+        return None
+    return row[0], parse_iso_ts(row[1]), row[2] or ''
+
+
+def agy_conversation_steps(conv_id):
+    db = AGY_DATA / 'conversation_summaries.db'
+    if not conv_id or not db.exists():
+        return 0
+    try:
+        with closing(sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=1)) as con:
+            row = con.execute(
+                'SELECT step_count FROM conversation_summaries WHERE conversation_id = ?',
+                (conv_id,),
+            ).fetchone()
+    except sqlite3.Error:
+        return 0
+    return int(row[0]) if row and row[0] else 0
+
+
+def agy_tui_open_conversation(pane_pid):
+    target_pid = None
+    for item in Path('/proc').iterdir():
+        if not item.name.isdigit():
+            continue
+        pid = int(item.name)
+        try:
+            raw = (item / 'stat').read_text()
+            title, fields = raw.rsplit(')', 1)
+            comm = title.split('(', 1)[1]
+            ppid = int(fields.split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        if comm == 'agy' and (ppid == pane_pid or pid == pane_pid):
+            target_pid = pid
+            if ppid == pane_pid:
+                break
+    if not target_pid:
+        return None, 0.0
+    presence_dir = AGY_DATA / 'presence'
+    try:
+        for fd in (Path('/proc') / str(target_pid) / 'fd').iterdir():
+            try:
+                dest = Path(os.readlink(fd))
+            except OSError:
+                continue
+            if dest.parent == presence_dir and dest.suffix == '.lock' and UUID_RE.fullmatch(dest.stem):
+                try:
+                    mtime = dest.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                return dest.stem, mtime
+    except OSError:
+        pass
+    return None, 0.0
+
+
+def agy_prompt_ready(pane):
+    lines = [line.rstrip() for line in pane.splitlines() if line.strip()]
+    if len(lines) < 4:
+        return False
+    tail = '\n'.join(lines[-12:])
+    if PROMPT_RE.search(tail) or re.search(r'(?i)(allow once|deny|\[y/n\]|select conversation)', tail):
+        return False
+    footer = lines[-1].lower()
+    return (
+        bool(re.fullmatch(r'─{10,}', lines[-4]))
+        and bool(re.fullmatch(r'>\s*', lines[-3]))
+        and bool(re.fullmatch(r'─{10,}', lines[-2]))
+        and ('shortcuts' in footer or 'esc to cancel' in footer)
+    )
+
+
+def sync_agy():
+    if 'agy' not in sessions():
+        return False
+    meta = run(*tm, 'list-panes', '-t', 'agy', '-F', '#{pane_pid} #{pane_in_mode}').stdout.strip().split()
+    if len(meta) != 2 or meta[1] != '0' or not meta[0].isdigit():
+        return False
+    latest = latest_agy_conversation()
+    if not latest:
+        return False
+    target_id, target_ts, target_status = latest
+    open_id, lock_ts = agy_tui_open_conversation(int(meta[0]))
+    if open_id == target_id:
+        return False
+    if open_id and agy_conversation_steps(open_id) > 0:
+        if target_status != 'CASCADE_RUN_STATUS_RUNNING' and target_ts <= lock_ts:
+            return False
+    pane = run(*tm, 'capture-pane', '-p', '-t', 'agy').stdout
+    capture_agy_host(pane)
+    if not agy_prompt_ready(pane):
+        return False
+    run(*tm, 'send-keys', '-t', 'agy', '-l', f'/resume {target_id}')
+    run(*tm, 'send-keys', '-t', 'agy', 'Enter')
+    return True
 
 
 def inspect():
@@ -181,10 +352,10 @@ def inspect():
             states[name] = 'running'
             if name == 'agy':
                 pane = run(*tm, 'capture-pane', '-p', '-t', 'agy', '-S', '-80').stdout
-                match = re.search(r'(?i)hostname\s*[:·]\s*([a-z0-9-]{3,70})', pane)
-                if match:
-                    states[name] = 'host ' + match[1]
-                elif re.search(r'(?i)(trust (this|the) (folder|directory)|sign in with google)', pane):
+                hostname = capture_agy_host(pane)
+                if hostname:
+                    states[name] = 'host ' + hostname
+                elif PROMPT_RE.search(pane):
                     states[name] = 'prompt'
     return dict(agents=states, wake=bool(load('awake')))
 
@@ -259,6 +430,8 @@ def pairing(cmd, owner):
 
 def action(cmd, name):
     if cmd == 'attach' and name in agents:
+        if name == 'agy':
+            sync_agy()
         os.execvp('tmux', tm + ['attach-session', '-t', name])
     if cmd == 'login' and name == 'claude':
         os.chdir(home)

@@ -117,6 +117,25 @@ for line in sys.stdin:
         self.assertEqual((self.root/'run/codex').read_text(),'failed')
         self.assertFalse((self.root/'run/pair.sock').exists())
 
+    def test_no_color_stripped_in_tmux(self):
+        self.env['NO_COLOR'] = '1'
+        self.env['CODEX_CI'] = '1'
+        self.stub('agy', '''import json, os, time
+open("agy-env.json", "w").write(json.dumps({
+    "no_color": "NO_COLOR" in os.environ,
+    "codex_ci": "CODEX_CI" in os.environ,
+    "colorterm": os.environ.get("COLORTERM", ""),
+}))
+print("Hostname: color-host", flush=True)
+time.sleep(90)''')
+        res = self.call('start', 'agy')
+        self.assertEqual(res['agents']['agy'], 'host color-host')
+        info = json.loads((self.root / 'agy-env.json').read_text())
+        self.assertFalse(info['no_color'])
+        self.assertFalse(info['codex_ci'])
+        self.assertEqual(info['colorterm'], 'truecolor')
+        self.call('stop', 'agy')
+
 
 if __name__=='__main__':
     unittest.main()
