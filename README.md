@@ -3,19 +3,27 @@
 Run Antigravity, Codex and Claude Code independently on an Android phone. Each agent gets its own tmux session, starting in the Termux home folder. Use your provider's mobile app to control the local host, or attach to the terminal directly. This independent project includes a Python session manager, a Codex stdio adapter and integration tests.
 
 <p align="center">
-  <img src="docs/screens/cover.webp" width="820" alt="Session status in Termux">
+  <img src="docs/screens/cover.webp" width="720" alt="Termux Agent Sessions terminal preview showing agent status at rest and 15 passing isolated tests">
 </p>
 
-This on-device capture shows the session manager at rest and a run of its isolated tests. The tests use simulated provider CLIs.
+These on-device captures show the session manager at rest and a run of its isolated tests using simulated provider CLIs. Click any screenshot to view it full size.
 
-<details>
-<summary>View 2 screenshots</summary>
+<table>
+  <tr>
+    <td align="center">
+      <a href="docs/screens/sessions.webp"><img src="docs/screens/sessions.webp" width="510" alt="Termux terminal showing ./agents.py status with agy, codex, and claude off, wake lock false, and 15 unit tests passing"></a>
+      <br>
+      <sub>Agent status at rest (<code>./agents.py status</code>) and test summary</sub>
+    </td>
+    <td align="center">
+      <a href="docs/screens/sessions-tests.webp"><img src="docs/screens/sessions-tests.webp" width="270" alt="Termux terminal output from python -m unittest -v showing all 15 isolated session, pairing, and resilience tests passing"></a>
+      <br>
+      <sub>Verbose run of all 15 isolated tests (simulated CLIs)</sub>
+    </td>
+  </tr>
+</table>
 
-<p align="center">
-  <a href="docs/screens/sessions.webp"><img src="docs/screens/sessions.webp" width="92%" alt="Status and test summary"></a>
-  <a href="docs/screens/sessions-tests.webp"><img src="docs/screens/sessions-tests.webp" width="92%" alt="Complete test run on Android"></a>
-</p>
-</details>
+[View Termux Agent Sessions in the portfolio ↗](https://rohit-singh-dev.vercel.app/#project/termux-agent-sessions)
 
 ## Start
 
