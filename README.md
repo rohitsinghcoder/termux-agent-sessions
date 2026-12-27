@@ -2,6 +2,21 @@
 
 Run Antigravity, Codex and Claude Code independently on an Android phone. Each agent gets its own tmux session, starting in the Termux home folder. Use your provider's mobile app to control the local host, or attach to the terminal directly. This independent project includes a Python session manager, a Codex stdio adapter and integration tests.
 
+<p align="center">
+  <img src="docs/screens/cover.webp" width="820" alt="Session status in Termux">
+</p>
+
+This on-device capture shows the session manager at rest and a run of its isolated tests. The tests use simulated provider CLIs.
+
+<details>
+<summary>View 2 screenshots</summary>
+
+<p align="center">
+  <a href="docs/screens/sessions.webp"><img src="docs/screens/sessions.webp" width="92%" alt="Status and test summary"></a>
+  <a href="docs/screens/sessions-tests.webp"><img src="docs/screens/sessions-tests.webp" width="92%" alt="Complete test run on Android"></a>
+</p>
+</details>
+
 ## Start
 
 Use a standard Termux install. Install and sign in to the CLIs you want to use separately. Check that their remote-control features are available on your account. The scripts do not install or update provider tools.
